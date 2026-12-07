@@ -15,28 +15,22 @@ Requirements:
 import os
 import io
 import cv2
+import time
+import threading
 import tempfile
 import datetime
 import warnings
+import urllib.request
 import numpy as np
 import torch
 import torch.nn as nn
 import timm
 import streamlit as st
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_pdf import PdfPages
 from PIL import Image
 
 warnings.filterwarnings("ignore")
 
-# Pre-build matplotlib font cache silently so it never blocks the UI
-import matplotlib.font_manager as _fmgr
-try:
-    _fmgr._load_fontmanager(try_read_cache=False)
-except Exception:
-    pass
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ================================================================
 # PAGE CONFIG  — must be first Streamlit call
@@ -174,7 +168,7 @@ footer {visibility: hidden;}
 
 
 # ================================================================
-# MODEL ARCHITECTURE
+# MODEL ARCHITECTURE  (unchanged — must match best_model.pth)
 # ================================================================
 class ChannelAttention(nn.Module):
     def __init__(self, in_channels, reduction=16):
@@ -237,50 +231,163 @@ class AttentionXception(nn.Module):
 
 
 # ================================================================
-# MODEL LOADER — cached forever, loads once on startup
+# BACKGROUND MODEL LOADER
+# The page renders immediately; this thread loads + warms the model.
+# One holder per model path, cached for the whole server lifetime.
 # ================================================================
+class ModelHolder:
+    def __init__(self, path):
+        self.path    = path
+        self.model   = None
+        self.device  = "cuda" if torch.cuda.is_available() else "cpu"
+        self.error   = None
+        self.seconds = None
+        self.ready   = threading.Event()
+        threading.Thread(target=self._load, daemon=True).start()
+
+    def _build(self, state):
+        """Fast build: skip random weight init by creating on the meta
+        device, then adopt the checkpoint tensors directly."""
+        try:
+            with torch.device("meta"):
+                m = AttentionXception()
+            m.load_state_dict(state, assign=True)
+            if any(t.is_meta for t in list(m.parameters()) + list(m.buffers())):
+                raise RuntimeError("meta tensors left over")
+            return m
+        except Exception:
+            m = AttentionXception()
+            m.load_state_dict(state)
+            return m
+
+    def _load(self):
+        t0 = time.time()
+        try:
+            torch.set_num_threads(max(1, os.cpu_count() or 1))
+            try:
+                state = torch.load(self.path, map_location="cpu", weights_only=True)
+            except Exception:
+                state = torch.load(self.path, map_location="cpu", weights_only=False)
+            if isinstance(state, dict) and "model_state_dict" in state:
+                state = state["model_state_dict"]
+
+            model = self._build(state).to(self.device).eval()
+
+            # warm-up so the first real request is fast
+            with torch.inference_mode():
+                model(torch.zeros(1, 3, 299, 299, device=self.device))
+
+            self.model   = model
+            self.seconds = time.time() - t0
+            print(f"[DeepShield] model ready in {self.seconds:.1f}s on {self.device}")
+        except Exception as e:
+            self.error = str(e)
+            print("[DeepShield] model load failed:", e)
+        finally:
+            self.ready.set()
+
+
 @st.cache_resource(show_spinner=False)
-def load_model(model_path):
-    import time
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model  = AttentionXception()
-
-    start = time.time()
-
-    # Try weights_only=True first (safer/faster), fall back for older .pth files
-    # that contain custom Python objects pickled into the checkpoint.
-    try:
-        state = torch.load(model_path, map_location=device, weights_only=True)
-    except Exception:
-        state = torch.load(model_path, map_location=device, weights_only=False)
-
-    if "model_state_dict" in state:
-        state = state["model_state_dict"]
-
-    model.load_state_dict(state)
-    model.to(device)
-    model.eval()
-
-    # Warmup pass so first real image is instant.
-    # Uses no_grad here only — GradCAM calls use enable_grad() inside generate().
-    with torch.no_grad():
-        dummy = torch.zeros(1, 3, 299, 299, device=device)
-        _ = model(dummy)
-
-    print(f"[DeepShield] Model ready in {time.time()-start:.2f}s on {device.upper()}")
-    return model, device
+def get_holder(path):
+    return ModelHolder(path)
 
 
 # ================================================================
-# FACE EXTRACTOR (RetinaFace — optional, falls back to full frame)
+# FACE DETECTION — OpenCV only (no TensorFlow, no big downloads)
+#   1) YuNet ONNX (230 KB, accurate)  — used if the file is present,
+#      otherwise downloaded once in the background.
+#   2) Haar cascade (ships inside opencv) — instant fallback.
+#   3) Full frame — last resort.
 # ================================================================
+YUNET_NAME = "face_detection_yunet_2023mar.onnx"
+YUNET_PATH = os.path.join(APP_DIR, YUNET_NAME)
+YUNET_URLS = [
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/" + YUNET_NAME,
+    "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/" + YUNET_NAME,
+]
+
+
+def _download_yunet():
+    if os.path.exists(YUNET_PATH):
+        return
+    for url in YUNET_URLS:
+        try:
+            tmp = YUNET_PATH + ".part"
+            with urllib.request.urlopen(url, timeout=15) as r, open(tmp, "wb") as f:
+                data = r.read()
+            if len(data) > 100_000:          # sanity check (not an LFS pointer)
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, YUNET_PATH)
+                return
+        except Exception:
+            continue
+
+
 @st.cache_resource(show_spinner=False)
-def load_face_extractor():
+def init_face_detector():
+    if not os.path.exists(YUNET_PATH):
+        threading.Thread(target=_download_yunet, daemon=True).start()
+    haar = cv2.CascadeClassifier(
+        os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"))
+    return {"haar": haar}
+
+
+def detect_faces(img_rgb, det):
+    """Return list of (x1,y1,x2,y2) boxes, biggest first."""
+    h, w = img_rgb.shape[:2]
+    scale = min(1.0, 640.0 / max(h, w))
+    small = cv2.resize(img_rgb, (int(w * scale), int(h * scale))) if scale < 1 else img_rgb
+    sh, sw = small.shape[:2]
+    boxes = []
+
+    if os.path.exists(YUNET_PATH):
+        try:
+            fd = cv2.FaceDetectorYN.create(YUNET_PATH, "", (sw, sh), 0.8, 0.3, 50)
+            fd.setInputSize((sw, sh))
+            _, faces = fd.detect(cv2.cvtColor(small, cv2.COLOR_RGB2BGR))
+            if faces is not None:
+                for f in faces:
+                    x, y, bw, bh = f[:4]
+                    boxes.append((x, y, x + bw, y + bh))
+        except Exception:
+            boxes = []
+
+    if not boxes:
+        gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+        found = det["haar"].detectMultiScale(
+            gray, scaleFactor=1.1, minNeighbors=5,
+            minSize=(max(40, min(sh, sw) // 12),) * 2)
+        for (x, y, bw, bh) in found:
+            boxes.append((x, y, x + bw, y + bh))
+
+    boxes = [(int(x1 / scale), int(y1 / scale), int(x2 / scale), int(y2 / scale))
+             for x1, y1, x2, y2 in boxes]
+    boxes.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    return boxes
+
+
+def crop_with_margin(img_rgb, box, margin=0.30):
+    h, w = img_rgb.shape[:2]
+    x1, y1, x2, y2 = box
+    dw = int((x2 - x1) * margin)
+    dh = int((y2 - y1) * margin)
+    x1 = max(0, x1 - dw); y1 = max(0, y1 - dh)
+    x2 = min(w, x2 + dw); y2 = min(h, y2 + dh)
+    face = img_rgb[y1:y2, x1:x2]
+    return face if face.size > 0 else None
+
+
+def extract_face(img_rgb, det, margin=0.30):
+    """Crop the largest face. Falls back to the full frame."""
     try:
-        from retinaface import RetinaFace
-        return RetinaFace, True
+        for box in detect_faces(img_rgb, det)[:1]:
+            face = crop_with_margin(img_rgb, box, margin)
+            if face is not None:
+                return cv2.resize(face, (299, 299)), True
     except Exception:
-        return None, False
+        pass
+    return cv2.resize(img_rgb, (299, 299)), False
 
 
 # ================================================================
@@ -290,118 +397,52 @@ MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
+def to_rgb_uint8(img):
+    if not isinstance(img, np.ndarray):
+        img = np.array(img)
+    if img.dtype != np.uint8:
+        img = (img * 255).astype(np.uint8)
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    if img.shape[2] == 4:
+        img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
+    return np.ascontiguousarray(img)
+
+
 def preprocess(img_rgb, device, size=299):
-    if not isinstance(img_rgb, np.ndarray):
-        img_rgb = np.array(img_rgb)
-    if img_rgb.dtype != np.uint8:
-        img_rgb = (img_rgb * 255).astype(np.uint8)
-    if len(img_rgb.shape) == 2:
-        img_rgb = cv2.cvtColor(img_rgb, cv2.COLOR_GRAY2RGB)
-    if img_rgb.shape[2] == 4:
-        img_rgb = cv2.cvtColor(img_rgb, cv2.COLOR_RGBA2RGB)
-    img = cv2.resize(img_rgb, (size, size)).astype(np.float32) / 255.0
+    img = cv2.resize(to_rgb_uint8(img_rgb), (size, size)).astype(np.float32) / 255.0
     img = (img - MEAN) / STD
-    return (
-        torch.from_numpy(np.ascontiguousarray(img))
-        .permute(2, 0, 1).unsqueeze(0).float().to(device)
-    )
-
-
-def preprocess_face_crop(face_bgr_or_rgb, device):
-    """Fast preprocess for an already-cropped face numpy array."""
-    fc = cv2.resize(face_bgr_or_rgb, (299, 299)).astype(np.float32) / 255.0
-    fc = (fc - MEAN) / STD
-    return (
-        torch.from_numpy(np.ascontiguousarray(fc))
-        .permute(2, 0, 1).unsqueeze(0).float().to(device)
-    )
+    return (torch.from_numpy(np.ascontiguousarray(img))
+            .permute(2, 0, 1).unsqueeze(0).float().to(device))
 
 
 # ================================================================
-# FACE DETECTION
+# GRAD-CAM  (fast)
+# Only differentiates w.r.t. the CBAM spatial-conv output instead of
+# running a full backward pass through the whole Xception backbone.
+# Result is mathematically identical to the original implementation.
 # ================================================================
-def extract_face(img_rgb, rf_module, rf_ready, margin=0.30):
-    """Crop largest face. Falls back to full frame."""
-    h, w = img_rgb.shape[:2]
-    if rf_ready and rf_module is not None:
-        try:
-            img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
-            faces   = rf_module.detect_faces(img_bgr, threshold=0.90)
-            if isinstance(faces, dict) and faces:
-                best, best_area = None, -1
-                for val in faces.values():
-                    x1, y1, x2, y2 = val["facial_area"]
-                    area = (x2 - x1) * (y2 - y1)
-                    if area > best_area:
-                        best_area, best = area, val
-                if best:
-                    x1, y1, x2, y2 = best["facial_area"]
-                    dw = int((x2 - x1) * margin)
-                    dh = int((y2 - y1) * margin)
-                    x1 = max(0, x1 - dw); y1 = max(0, y1 - dh)
-                    x2 = min(w, x2 + dw); y2 = min(h, y2 + dh)
-                    face = img_rgb[y1:y2, x1:x2]
-                    if face.size > 0:
-                        return cv2.resize(face, (299, 299)), True
-        except Exception:
-            pass
-    return cv2.resize(img_rgb, (299, 299)), False
-
-
-# ================================================================
-# GRAD-CAM
-# FIX: torch.enable_grad() context manager added inside generate()
-#      so GradCAM works correctly even if the caller is inside a
-#      torch.no_grad() block (e.g. Streamlit reruns, future refactors).
-# ================================================================
-class GradCAM:
-    """
-    Registers hooks on the CBAM spatial conv layer.
-    generate() explicitly enables grad via torch.enable_grad(),
-    making it safe to call from any context — no_grad or otherwise.
-    """
-    def __init__(self, model):
-        self.model       = model
-        self.gradients   = None
-        self.activations = None
-        self._hooks      = []
-        target = model.cbam.spatial.conv
-        self._hooks.append(target.register_forward_hook(
-            lambda m, i, o: setattr(self, "activations", o.detach())))
-        self._hooks.append(target.register_full_backward_hook(
-            lambda m, gi, go: setattr(self, "gradients", go[0].detach())))
-
-    def generate(self, tensor):
-        # FIX: explicitly enable gradients so GradCAM works regardless of
-        # any outer torch.no_grad() context that may have been set upstream.
+def gradcam(model, tensor):
+    store = {}
+    target = model.cbam.spatial.conv
+    h = target.register_forward_hook(lambda m, i, o: store.__setitem__("act", o))
+    try:
         with torch.enable_grad():
-            self.model.zero_grad()
-            self.model.eval()          # keep BN/Dropout in eval mode
-            out = self.model(tensor)
-            out.backward(torch.ones_like(out))
+            out = model(tensor)
+            act = store["act"]
+            grad = torch.autograd.grad(out.sum(), act)[0]
+    finally:
+        h.remove()
 
-        if self.gradients is None:
-            # Fallback: return blank cam — avoids crash if hooks misfired
-            cam = np.zeros((10, 10), dtype=np.float32)
-        else:
-            w   = self.gradients.mean(dim=[2, 3], keepdim=True)
-            cam = torch.relu((w * self.activations).sum(1)).squeeze()
-
-            # FIX: guard against 0-d tensor when spatial dims collapse to 1×1
-            if cam.dim() == 0:
-                cam = cam.unsqueeze(0).unsqueeze(0).expand(10, 10)
-
-            cam = cam.cpu().numpy()
-            cam -= cam.min()
-            if cam.max() > 0:
-                cam /= cam.max()
-
-        prob = torch.sigmoid(out).item()
-        return cam, prob
-
-    def remove(self):
-        for h in self._hooks:
-            h.remove()
+    w   = grad.mean(dim=[2, 3], keepdim=True)
+    cam = torch.relu((w * act).sum(1)).squeeze()
+    if cam.dim() == 0:
+        cam = cam.reshape(1, 1).expand(10, 10)
+    cam = cam.detach().cpu().numpy().astype(np.float32)
+    cam -= cam.min()
+    if cam.max() > 0:
+        cam /= cam.max()
+    return cam, torch.sigmoid(out).item()
 
 
 def make_overlay(face_rgb, cam):
@@ -414,43 +455,37 @@ def make_overlay(face_rgb, cam):
 
 
 # ================================================================
-# INFERENCE — IMAGE
+# INFERENCE
 # ================================================================
-def run_inference(model, device, img_rgb, threshold=0.5,
-                  rf_module=None, rf_ready=False):
-    face_rgb, face_detected = extract_face(img_rgb, rf_module, rf_ready)
-    tensor                  = preprocess(face_rgb, device)
-
-    # GradCAM.generate() handles enable_grad() internally — safe to call here
-    gcam             = GradCAM(model)
-    cam, prob_fake   = gcam.generate(tensor)
-    gcam.remove()
-
+def run_inference(model, device, img_rgb, threshold, det):
+    face_rgb, face_detected = extract_face(img_rgb, det)
+    tensor         = preprocess(face_rgb, device)
+    cam, prob_fake = gradcam(model, tensor)
     overlay, heatmap = make_overlay(face_rgb, cam)
     label = "FAKE" if prob_fake >= threshold else "REAL"
     conf  = prob_fake if label == "FAKE" else 1 - prob_fake
     return label, prob_fake, conf, overlay, heatmap, face_detected
 
 
-# ================================================================
-# INFERENCE — single frame (no GradCAM, faster for video)
-# ================================================================
-def infer_frame(model, device, face_rgb):
-    fc = cv2.resize(face_rgb, (299, 299)).astype(np.float32) / 255.0
-    fc = (fc - MEAN) / STD
-    tensor = (
-        torch.from_numpy(np.ascontiguousarray(fc))
-        .permute(2, 0, 1).unsqueeze(0).float().to(device)
-    )
-    with torch.no_grad():
-        prob = torch.sigmoid(model(tensor)).item()
-    return prob
+def infer_batch(model, device, faces_rgb):
+    """Probabilities for a list of face crops in ONE forward pass."""
+    batch = np.stack([
+        (cv2.resize(f, (299, 299)).astype(np.float32) / 255.0 - MEAN) / STD
+        for f in faces_rgb
+    ])
+    t = torch.from_numpy(np.ascontiguousarray(batch)).permute(0, 3, 1, 2).float().to(device)
+    with torch.inference_mode():
+        return torch.sigmoid(model(t)).cpu().numpy().tolist()
 
 
 # ================================================================
-# PDF REPORT
+# PDF REPORT  (matplotlib imported lazily — keeps startup fast)
 # ================================================================
 def generate_pdf(results, mode, source_name, threshold):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
     buf          = io.BytesIO()
     ts           = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     fakes        = [r for r in results if r["label"] == "FAKE"]
@@ -554,6 +589,8 @@ def generate_pdf(results, mode, source_name, threshold):
     return buf
 
 
+
+
 # ================================================================
 # UI HELPERS
 # ================================================================
@@ -597,6 +634,44 @@ def section(title):
                 unsafe_allow_html=True)
 
 
+
+
+# ================================================================
+# SMALL HELPERS
+# ================================================================
+def fig_to_timeline(results, threshold, figsize=(8, 2.5)):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=figsize)
+    fig.patch.set_facecolor("#12152a")
+    ax.set_facecolor("#12152a")
+    fn   = [r["frame_no"] for r in results]
+    pb   = [r["prob_fake"] * 100 for r in results]
+    cols = ["#ff4444" if p >= 50 else "#00e676" for p in pb]
+    ax.bar(fn, pb, color=cols, width=max(max(fn), 1) / max(len(fn), 1) * 0.8)
+    ax.axhline(threshold * 100, color="white", ls="--", lw=1, alpha=0.4,
+               label=f"Threshold {threshold*100:.0f}%")
+    ax.set_xlabel("Frame number", color="#9ca3af", fontsize=8)
+    ax.set_ylabel("Fake %", color="#9ca3af", fontsize=8)
+    ax.tick_params(colors="#9ca3af", labelsize=7)
+    ax.set_ylim([0, 105])
+    ax.legend(fontsize=7, labelcolor="#9ca3af", facecolor="#12152a", edgecolor="#1e2340")
+    for sp in ax.spines.values():
+        sp.set_edgecolor("#1e2340")
+    plt.tight_layout()
+    return fig, plt
+
+
+def cached_pdf(key, results, mode, name, threshold):
+    """Build the PDF once per (result, threshold), not on every rerun."""
+    store = st.session_state.setdefault("_pdf_cache", {})
+    if key not in store:
+        store.clear()
+        store[key] = generate_pdf(results, mode, name, threshold).getvalue()
+    return store[key]
+
+
 # ================================================================
 # SIDEBAR
 # ================================================================
@@ -619,7 +694,7 @@ with st.sidebar:
     section("Model")
     model_path = st.text_input(
         "Path to best_model.pth",
-        value="best_model.pth",
+        value=os.path.join(APP_DIR, "best_model.pth"),
         label_visibility="collapsed"
     )
 
@@ -633,6 +708,11 @@ with st.sidebar:
         "Video Frame Skip", min_value=5, max_value=60,
         value=30, step=5,
         help="Every Nth frame analysed. 30=fast, 10=thorough"
+    )
+    max_frames = st.slider(
+        "Max video frames", min_value=10, max_value=80,
+        value=30, step=5,
+        help="Upper limit of frames analysed per video (keeps long videos fast)"
     )
 
     st.divider()
@@ -653,7 +733,8 @@ with st.sidebar:
 
 
 # ================================================================
-# STARTUP — load model once, stays cached for all users/reruns
+# HEADER + NON-BLOCKING MODEL STATUS
+# The page is fully usable while the model loads in the background.
 # ================================================================
 st.markdown("""
 <div style='padding: 2rem 0 1.5rem'>
@@ -662,41 +743,56 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-# FIX: initialise flags before the try/except block so that a partial
-# failure (e.g. load_model raises after cache miss) never leaves
-# _model/_device in an indeterminate state across reruns.
-_model_ok = False
-_model    = None
-_device   = None
+_face_det = init_face_detector()
+_holder   = get_holder(model_path) if os.path.exists(model_path) else None
 
-if not os.path.exists(model_path):
+
+def _banner(color, bg, text):
     st.markdown(f"""
-    <div style='background:#2d0a0a;border:1px solid #ff4444;border-radius:8px;
+    <div style='background:{bg};border:1px solid {color};border-radius:8px;
                 padding:0.6rem 1rem;margin-bottom:1rem;
-                font-family:Space Mono,monospace;font-size:0.78rem;color:#ff4444'>
-        ⚠ Model not found at <b>{model_path}</b> — enter correct path in sidebar
+                font-family:Space Mono,monospace;font-size:0.78rem;color:{color}'>
+        {text}
     </div>""", unsafe_allow_html=True)
-else:
-    with st.spinner("⚡ Loading model into memory... (one-time, ~30s on CPU)"):
-        try:
-            _model, _device = load_model(model_path)
-            # FIX: only set True AFTER both assignments succeed
-            _model_ok = True
-        except Exception as _e:
-            st.error(f"Failed to load model: {_e}")
 
-    if _model_ok:
-        st.markdown(f"""
-        <div style='background:#0a2d1a;border:1px solid #00e676;border-radius:8px;
-                    padding:0.6rem 1rem;margin-bottom:1rem;
-                    font-family:Space Mono,monospace;font-size:0.78rem;color:#00e676'>
-            ✓ Model ready &nbsp;·&nbsp; Device: <b>{_device.upper()}</b>
-            &nbsp;·&nbsp; Threshold: {threshold}
-            &nbsp;·&nbsp; Upload image or video below
-        </div>""", unsafe_allow_html=True)
 
-# RetinaFace — silent fallback if not installed
-_rf_module, _rf_ready = load_face_extractor()
+@st.fragment(run_every=1.5 if (_holder is not None and not _holder.ready.is_set()) else None)
+def model_status():
+    if _holder is None:
+        _banner("#ff4444", "#2d0a0a",
+                f"⚠ Model not found at <b>{model_path}</b> — enter correct path in sidebar")
+    elif not _holder.ready.is_set():
+        _banner("#f59e0b", "#2d210a",
+                "⏳ Model warming up in the background — you can already pick your files")
+    elif _holder.error:
+        _banner("#ff4444", "#2d0a0a", f"✗ Failed to load model: {_holder.error}")
+    else:
+        _banner("#00e676", "#0a2d1a",
+                f"✓ Model ready in {_holder.seconds:.1f}s &nbsp;·&nbsp; "
+                f"Device: <b>{_holder.device.upper()}</b> &nbsp;·&nbsp; "
+                f"Threshold: {threshold}")
+    # once loading finishes, refresh the whole page once so the poller stops
+    if _holder is not None and _holder.ready.is_set() and not st.session_state.get("_ready_rerun"):
+        st.session_state["_ready_rerun"] = True
+        st.rerun()
+
+
+model_status()
+
+
+def get_ready_model():
+    """Wait (with a spinner) until the background load is done."""
+    if _holder is None:
+        st.error("Model file not found — check the path in the sidebar.")
+        return None, None
+    if not _holder.ready.is_set():
+        with st.spinner("Model is still warming up — starting as soon as it's ready..."):
+            _holder.ready.wait()
+    if _holder.error:
+        st.error(f"Failed to load model: {_holder.error}")
+        return None, None
+    return _holder.model, _holder.device
+
 
 # ================================================================
 # TABS
@@ -721,18 +817,17 @@ with tab_img:
 
         if uploaded:
             img_pil = Image.open(uploaded).convert("RGB")
+            # huge phone photos slow everything down — cap the longest side
+            img_pil.thumbnail((1600, 1600))
             img_rgb = np.array(img_pil)
-            st.image(img_rgb, caption="Uploaded image", use_column_width=True)
+            st.image(img_rgb, caption="Uploaded image", use_container_width=True)
 
             if st.button("🔍  Analyse Image", key="btn_img"):
-                if not _model_ok:
-                    st.error("Model not loaded — check path in sidebar.")
-                else:
+                model, device = get_ready_model()
+                if model is not None:
                     with st.spinner("Analysing image..."):
                         label, prob_fake, conf, overlay, heatmap, face_det = run_inference(
-                            _model, _device, img_rgb, threshold,
-                            _rf_module, _rf_ready
-                        )
+                            model, device, img_rgb, threshold, _face_det)
                     st.session_state["img_result"] = {
                         "label":         label,
                         "prob_fake":     prob_fake,
@@ -751,7 +846,7 @@ with tab_img:
             r = st.session_state["img_result"]
 
             det_color  = "#00b4d8" if r.get("face_detected") else "#f59e0b"
-            det_status = "RetinaFace crop" if r.get("face_detected") else "Full frame (no face detected)"
+            det_status = "Face crop" if r.get("face_detected") else "Full frame (no face detected)"
             st.markdown(f"""
             <div style='font-family:Space Mono,monospace;font-size:0.72rem;
                         color:{det_color};margin-bottom:1rem'>
@@ -769,9 +864,9 @@ with tab_img:
             section("Grad-CAM Attention Map")
             g1, g2 = st.columns(2)
             with g1:
-                st.image(r["heatmap"],  caption="Attention heatmap", use_column_width=True)
+                st.image(r["heatmap"], caption="Attention heatmap", use_container_width=True)
             with g2:
-                st.image(r["overlay"],  caption="Overlay on face",   use_column_width=True)
+                st.image(r["overlay"], caption="Overlay on face", use_container_width=True)
 
             section("Export")
             result_entry = [{
@@ -781,11 +876,12 @@ with tab_img:
                 "original_rgb": r["original"],
                 "overlay_rgb":  r["overlay"],
             }]
-            pdf_buf = generate_pdf(result_entry, "image", r["name"], threshold)
+            pdf_bytes = cached_pdf(("img", r["name"], round(r["prob_fake"], 6), threshold),
+                                   result_entry, "image", r["name"], threshold)
             st.download_button(
                 label="📄  Download PDF Report",
-                data=pdf_buf,
-                file_name=f"deepshield_{r['name'].split('.')[0]}.pdf",
+                data=pdf_bytes,
+                file_name=f"deepshield_{r['name'].rsplit('.', 1)[0]}.pdf",
                 mime="application/pdf"
             )
         else:
@@ -799,6 +895,85 @@ with tab_img:
 # ================================================================
 # TAB 2 — VIDEO
 # ================================================================
+def analyse_video(model, device, tmp_path, frame_skip, max_frames, threshold, det):
+    cap = cv2.VideoCapture(tmp_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+
+    # choose the stride so that we never analyse more than max_frames
+    stride = frame_skip
+    if total > 0:
+        stride = max(frame_skip, int(np.ceil(total / max_frames)))
+    wanted_total = max(total // stride, 1) if total else max_frames
+
+    results  = []
+    progress = st.progress(0, text="Reading video...")
+    status   = st.empty()
+    idx = 0
+
+    while len(results) < max_frames:
+        # sequential grab() is much faster than seeking with CAP_PROP_POS_FRAMES
+        if not cap.grab():
+            break
+        if idx % stride != 0:
+            idx += 1
+            continue
+        ok, frame_bgr = cap.retrieve()
+        frame_no = idx
+        idx += 1
+        if not ok:
+            continue
+
+        h, w = frame_bgr.shape[:2]
+        s = min(1.0, 640.0 / max(h, w))
+        if s < 1:
+            frame_bgr = cv2.resize(frame_bgr, (int(w * s), int(h * s)))
+        frame_rgb = np.ascontiguousarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+
+        crops, boxes = [], []
+        try:
+            for box in detect_faces(frame_rgb, det)[:5]:
+                c = crop_with_margin(frame_rgb, box)
+                if c is not None:
+                    crops.append(c); boxes.append(box)
+        except Exception:
+            pass
+        if not crops:
+            crops = [frame_rgb]
+
+        probs = infer_batch(model, device, crops)
+        best_i = int(np.argmax(probs))
+        frame_avg = float(np.mean(probs))
+        label = "FAKE" if frame_avg >= threshold else "REAL"
+        conf  = frame_avg if label == "FAKE" else 1 - frame_avg
+        summary = " ".join(f"{i}:{p*100:.0f}%" for i, p in enumerate(probs)) \
+                  if len(boxes) else f"full_frame:{probs[0]*100:.0f}%"
+
+        results.append({
+            "frame_no":     frame_no,
+            "label":        label,
+            "prob_fake":    frame_avg,
+            "conf":         conf,
+            "original_rgb": cv2.resize(frame_rgb, (299, 299)),
+            "overlay_rgb":  cv2.resize(crops[best_i], (299, 299)),
+            "face_summary": summary,
+            "n_faces":      len(boxes),
+        })
+
+        pct = min(100, int(len(results) / wanted_total * 100))
+        progress.progress(pct, text=f"Frame {frame_no}/{total}")
+        col_color = "#ff4444" if label == "FAKE" else "#00e676"
+        status.markdown(
+            f"<span style='font-family:Space Mono,monospace;font-size:0.78rem;"
+            f"color:#9ca3af'>Frame {frame_no} | {len(boxes)} face(s) | "
+            f"<b style='color:{col_color}'>{label}</b> {conf*100:.1f}%</span>",
+            unsafe_allow_html=True)
+
+    cap.release()
+    progress.empty()
+    status.empty()
+    return results
+
+
 with tab_vid:
     col_vu, col_vr = st.columns([1, 1], gap="large")
 
@@ -815,105 +990,22 @@ with tab_vid:
             st.video(vid_file)
 
             if st.button("🔍  Analyse Video", key="btn_vid"):
-                if not _model_ok:
-                    st.error("Model not loaded — check path in sidebar.")
-                    st.stop()
-
-                # Save upload to temp file
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
-                    tmp.write(vid_file.read())
-                    tmp_path = tmp.name
-
-                results   = []
-                progress  = st.progress(0, text="Reading video...")
-                status    = st.empty()
-
-                cap          = cv2.VideoCapture(tmp_path)
-                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                frames_to_process = max(total_frames // frame_skip, 1)
-
-                for i in range(frames_to_process):
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, i * frame_skip)
-                    ret, frame_bgr = cap.read()
-                    if not ret:
-                        break
-
-                    frame_no = i * frame_skip
-                    pct      = int((i + 1) / frames_to_process * 100)
-                    progress.progress(pct, text=f"Frame {frame_no}/{total_frames}")
-
-                    # Resize for speed
-                    frame_bgr = cv2.resize(frame_bgr, (640, 360))
-                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                    frame_rgb = np.ascontiguousarray(frame_rgb)
-
-                    face_probs   = []
-                    best_overlay = None
-                    best_prob    = 0.0
-                    face_summary = ""
-
-                    # Try RetinaFace
-                    if _rf_ready and _rf_module is not None:
-                        try:
-                            img_bgr_rf = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
-                            faces      = _rf_module.detect_faces(img_bgr_rf)
-                            if isinstance(faces, dict) and faces:
-                                for fid, face_val in faces.items():
-                                    x1, y1, x2, y2 = map(int, face_val["facial_area"])
-                                    face_crop = frame_rgb[y1:y2, x1:x2]
-                                    if face_crop.size == 0:
-                                        continue
-                                    prob = infer_frame(_model, _device, face_crop)
-                                    face_probs.append(prob)
-                                    if prob > best_prob:
-                                        best_prob    = prob
-                                        best_overlay = cv2.resize(face_crop, (299, 299))
-                                    face_summary += f"{fid}:{prob*100:.0f}% "
-                        except Exception:
-                            pass
-
-                    # Fallback — full frame
-                    if not face_probs:
-                        prob = infer_frame(_model, _device, frame_rgb)
-                        face_probs.append(prob)
-                        best_prob    = prob
-                        best_overlay = cv2.resize(frame_rgb, (299, 299))
-                        face_summary = f"full_frame:{prob*100:.0f}%"
-
-                    frame_avg = float(np.mean(face_probs))
-                    label     = "FAKE" if frame_avg >= threshold else "REAL"
-                    conf      = frame_avg if label == "FAKE" else 1 - frame_avg
-
-                    results.append({
-                        "frame_no":     frame_no,
-                        "label":        label,
-                        "prob_fake":    frame_avg,
-                        "conf":         conf,
-                        "original_rgb": cv2.resize(frame_rgb, (299, 299)),
-                        "overlay_rgb":  best_overlay,
-                        "face_summary": face_summary.strip(),
-                        "n_faces":      len(face_probs),
-                    })
-
-                    col_color = "#ff4444" if label == "FAKE" else "#00e676"
-                    status.markdown(
-                        f"<span style='font-family:Space Mono,monospace;"
-                        f"font-size:0.78rem;color:#9ca3af'>"
-                        f"Frame {frame_no} | {len(face_probs)} face(s) | "
-                        f"<b style='color:{col_color}'>{label}</b> "
-                        f"{conf*100:.1f}% | {face_summary}</span>",
-                        unsafe_allow_html=True
-                    )
-
-                cap.release()
-                os.unlink(tmp_path)
-                progress.empty()
-                status.empty()
-
-                st.session_state["vid_results"] = {
-                    "results": results,
-                    "name":    vid_file.name,
-                }
+                model, device = get_ready_model()
+                if model is not None:
+                    suffix = os.path.splitext(vid_file.name)[1] or ".mp4"
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                        tmp.write(vid_file.getbuffer())
+                        tmp_path = tmp.name
+                    try:
+                        results = analyse_video(model, device, tmp_path, frame_skip,
+                                                max_frames, threshold, _face_det)
+                    finally:
+                        try: os.unlink(tmp_path)
+                        except OSError: pass
+                    st.session_state["vid_results"] = {
+                        "results": results,
+                        "name":    vid_file.name,
+                    }
 
     with col_vr:
         section("Video Analysis Result")
@@ -950,45 +1042,26 @@ with tab_vid:
                 )
 
                 section("Frame-by-Frame Timeline")
-                fig, ax = plt.subplots(figsize=(8, 2.5))
-                fig.patch.set_facecolor("#12152a")
-                ax.set_facecolor("#12152a")
-                fn   = [r["frame_no"] for r in results]
-                pb   = [r["prob_fake"] * 100 for r in results]
-                cols = ["#ff4444" if p >= 50 else "#00e676" for p in pb]
-                ax.bar(fn, pb, color=cols,
-                       width=max(fn) / max(len(fn), 1) * 0.8)
-                ax.axhline(threshold * 100, color="white", ls="--",
-                           lw=1, alpha=0.4,
-                           label=f"Threshold {threshold*100:.0f}%")
-                ax.set_xlabel("Frame number", color="#9ca3af", fontsize=8)
-                ax.set_ylabel("Fake %",       color="#9ca3af", fontsize=8)
-                ax.tick_params(colors="#9ca3af", labelsize=7)
-                ax.set_ylim([0, 105])
-                ax.legend(fontsize=7, labelcolor="#9ca3af",
-                          facecolor="#12152a", edgecolor="#1e2340")
-                for sp in ax.spines.values():
-                    sp.set_edgecolor("#1e2340")
-                plt.tight_layout()
+                fig, plt = fig_to_timeline(results, threshold)
                 st.pyplot(fig, use_container_width=True)
-                plt.close()
+                plt.close(fig)
 
                 section("Frame Details")
+                rows = []
                 for r in results:
                     c    = "#ff4444" if r["label"] == "FAKE" else "#00e676"
                     nf   = r.get("n_faces", 1)
                     summ = r.get("face_summary", "")
                     row_class = "fake" if r["label"] == "FAKE" else "real"
-                    st.markdown(
+                    rows.append(
                         f"<div class='frame-row-{row_class}'>"
                         f"Frame {r['frame_no']:>5} &nbsp;·&nbsp; "
                         f"{nf} face(s) &nbsp;·&nbsp; "
                         f"<b style='color:{c}'>{r['label']}</b>"
                         f" &nbsp;·&nbsp; {r['prob_fake']*100:.1f}% fake"
                         f"{'&nbsp; | &nbsp;' + summ if summ else ''}"
-                        f"</div>",
-                        unsafe_allow_html=True
-                    )
+                        f"</div>")
+                st.markdown("".join(rows), unsafe_allow_html=True)
 
                 section("Sample Frames")
                 top_fake = sorted(fakes, key=lambda x: x["prob_fake"], reverse=True)[:2]
@@ -999,22 +1072,23 @@ with tab_vid:
                     for col, r in zip(gcols, samples):
                         c = "#ff4444" if r["label"] == "FAKE" else "#00e676"
                         with col:
-                            st.image(r["overlay_rgb"], use_column_width=True)
+                            st.image(r["overlay_rgb"], use_container_width=True)
                             st.markdown(
                                 f"<p style='text-align:center;"
                                 f"font-family:Space Mono,monospace;"
                                 f"font-size:0.7rem;color:{c}'>"
                                 f"Frame {r['frame_no']}<br>"
                                 f"{r['label']} {r['prob_fake']*100:.1f}%</p>",
-                                unsafe_allow_html=True
-                            )
+                                unsafe_allow_html=True)
 
                 section("Export")
-                pdf_buf = generate_pdf(results, "video", vr["name"], threshold)
+                pdf_bytes = cached_pdf(
+                    ("vid", vr["name"], len(results), round(avg_prob, 6), threshold),
+                    results, "video", vr["name"], threshold)
                 st.download_button(
                     label="📄  Download PDF Report",
-                    data=pdf_buf,
-                    file_name=f"deepshield_{vr['name'].split('.')[0]}.pdf",
+                    data=pdf_bytes,
+                    file_name=f"deepshield_{vr['name'].rsplit('.', 1)[0]}.pdf",
                     mime="application/pdf"
                 )
         else:
